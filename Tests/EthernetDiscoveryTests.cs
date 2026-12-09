@@ -57,13 +57,13 @@ internal static class EthernetDiscoveryTests
         }
     }
 
-    private static async Task RunAsync(bool live)
+    private static async Task RunAsync(bool live, bool wifiLive)
     {
         Check(ReachyEthernetDiscovery.IsWired(NetworkInterfaceType.Ethernet) &&
             ReachyEthernetDiscovery.IsWired(NetworkInterfaceType.GigabitEthernet), "wired adapter types are accepted");
         Check(!ReachyEthernetDiscovery.IsWired(NetworkInterfaceType.Wireless80211) &&
             !ReachyEthernetDiscovery.IsWired(NetworkInterfaceType.Tunnel), "Wi-Fi and VPN tunnels are excluded from Ethernet discovery");
-        var local = new ReachyEthernetDiscovery.WiredAddress
+        var local = new ReachyEthernetDiscovery.LocalAddress
         {
             Name = "Test Ethernet", Address = IPAddress.Parse("192.168.1.10"), Mask = IPAddress.Parse("255.255.255.0")
         };
@@ -83,6 +83,20 @@ internal static class EthernetDiscoveryTests
             "automatic /16 address is identified without a 65k-host scan");
         Check(ReachyEthernetDiscovery.IsPeerInSubnet(local, IPAddress.Parse(ReachyEthernetDiscovery.DirectEthernetFallbackHost)),
             "robot's direct Ethernet fallback is reachable from the PC automatic subnet");
+        local.Address = IPAddress.Parse("192.168.3.8");
+        local.Mask = IPAddress.Parse("255.255.254.0");
+        Check(!ReachyEthernetDiscovery.EnumerateSmallSubnet(local).Any() &&
+            ReachyEthernetDiscovery.EnumerateSmallSubnet(local, maxHostMask: 511).Count() == 509,
+            "Wi-Fi discovery can cover a /23 without enlarging Ethernet discovery");
+        var firstWifi = new ReachyEthernetDiscovery.Result { Host = "192.168.1.104", Port = 50055 };
+        var sameWifi = new ReachyEthernetDiscovery.Result { Host = firstWifi.Host, Port = 3972 };
+        var secondWifi = new ReachyEthernetDiscovery.Result { Host = "192.168.1.105", Port = 50055 };
+        Check(ReachyEthernetDiscovery.SelectWifiResult(new[] { null, firstWifi, sameWifi }) == firstWifi && firstWifi.Wireless,
+            "several ports of one Reachy resolve to one Wi-Fi robot");
+        Check(ReachyEthernetDiscovery.SelectWifiResult(new[] { firstWifi, secondWifi }).Ambiguous,
+            "two discovered Reachys require an explicit choice");
+        Check(!ReachyEthernetDiscovery.SelectWifiResult(Array.Empty<ReachyEthernetDiscovery.Result>()).Found,
+            "no verified Wi-Fi response leaves the client disconnected");
 
         var service = new RobotService();
         var port = new ServerPort("127.0.0.1", 0, ServerCredentials.Insecure);
@@ -143,12 +157,25 @@ internal static class EthernetDiscoveryTests
                     "IPv6 management probes are scoped to their wired interface");
             }
         }
+        if (wifiLive)
+        {
+            using (var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(25)))
+            {
+                var elapsed = Stopwatch.StartNew();
+                var result = await ReachyEthernetDiscovery.DiscoverWifiAsync(new[] { "192.168.1.118" },
+                    new[] { 50055, 3972 }, cancellation.Token);
+                Console.WriteLine($"LIVE Wi-Fi ({elapsed.Elapsed.TotalSeconds:F1}s): {result.Message}");
+                Check(result.Found && result.Wireless && result.Host != "192.168.1.118" &&
+                    ReachyEthernetDiscovery.FindWifiSource(result.Host) != null,
+                    "stale saved IP is replaced by a read-only verified Reachy on the Wi-Fi route");
+            }
+        }
         Console.WriteLine("All " + _checks + " checks passed.");
     }
 
     private static int Main(string[] args)
     {
-        try { RunAsync(args.Contains("--live")).GetAwaiter().GetResult(); return 0; }
+        try { RunAsync(args.Contains("--live"), args.Contains("--wifi-live")).GetAwaiter().GetResult(); return 0; }
         catch (Exception exception) { Console.Error.WriteLine(exception); return 1; }
     }
 }

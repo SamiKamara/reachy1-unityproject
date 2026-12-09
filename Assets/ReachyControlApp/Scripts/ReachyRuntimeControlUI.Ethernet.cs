@@ -66,14 +66,7 @@ namespace Reachy.ControlApp
         {
             if (!autoDetectEthernetRobot || _manualDisconnect) return false;
             return !_initialEthernetDiscoveryCompleted || _ethernetLinkUp &&
-                (Time.unscaledTime - _ethernetLinkSince < EthernetStartupWaitSeconds || mode == ReachyControlMode.RealRobot);
-        }
-
-        private bool ShouldUseEthernetReconnect()
-        {
-            return autoDetectEthernetRobot && !_manualDisconnect &&
-                _autoReconnectMode == ReachyControlMode.RealRobot &&
-                (_ethernetLinkUp || !string.IsNullOrEmpty(_ethernetSelectedHost));
+                mode == ReachyControlMode.Simulation && Time.unscaledTime - _ethernetLinkSince < EthernetStartupWaitSeconds;
         }
 
         private void UpdateEthernetDiscovery()
@@ -91,10 +84,22 @@ namespace Reachy.ControlApp
                     _nextEthernetDiscoveryAt = 0f;
                     if (!linkUp)
                     {
+                        bool lostRobotConnection = IsConnectedToSelectedEthernet();
+                        _ethernetSelectedHost = string.Empty;
+                        _ethernetSelectedPort = 0;
                         _pendingEthernetRecovery = null;
                         _ethernetNetworkRepairUsed = false;
                         _ethernetDiscoveryCancellation?.Cancel();
                         _ethernetDiscoveryStatus = "Ethernet disconnected. Waiting for the cable.";
+                        if (lostRobotConnection)
+                        {
+                            StopEthernetMotion("Reachy's Ethernet link disconnected.");
+                            _client.Disconnect();
+                            _connectedMode = null;
+                            _connectedNetworkLabel = null;
+                            if (autoReconnect && !_manualDisconnect)
+                                ScheduleAutoReconnect(0.5f, ReachyControlMode.RealRobot);
+                        }
                     }
                 }
                 if (!linkUp)
@@ -236,6 +241,8 @@ namespace Reachy.ControlApp
                 _connectedMode = null;
                 StopEthernetMotion("Ethernet joint data unavailable.");
                 _nextEthernetDiscoveryAt = 0f;
+                if (autoReconnect && !_manualDisconnect)
+                    ScheduleAutoReconnect(1f, ReachyControlMode.RealRobot);
                 SetStatus("Ethernet robot unavailable", "Waiting for verified joint data before reconnecting.");
             }
             _ethernetDiscoveryStatus = check.Discovery?.Message ?? "Waiting for Reachy on Ethernet.";
@@ -387,6 +394,7 @@ namespace Reachy.ControlApp
         private void ApplyEthernetRobot(ReachyEthernetDiscovery.Result result)
         {
             if (ReachyEthernetDiscovery.FindWiredSource(result.Host) == null) return;
+            if (IsRealRobotSessionActive() && _connectedNetworkLabel == "Wi-Fi") return;
             bool alreadyConnected = _client != null && _client.IsConnected &&
                 _connectedMode == ReachyControlMode.RealRobot &&
                 string.Equals(_client.ConnectedHost, result.Host, StringComparison.OrdinalIgnoreCase) &&

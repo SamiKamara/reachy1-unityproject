@@ -3,11 +3,13 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 
 using UnityEngine;
@@ -2322,6 +2324,7 @@ namespace Reachy.ControlApp
             _voiceTranscriptParser = new VoiceTranscriptIntentParser();
             localAiAgentPanelExpanded = false;
             _collapsed = startCollapsed;
+            RestoreConnectionPreference();
             _autoReconnectMode = mode;
             windowedWidth = Mathf.Clamp(windowedWidth, 320, 7680);
             windowedHeight = Mathf.Clamp(windowedHeight, 240, 4320);
@@ -2465,6 +2468,7 @@ namespace Reachy.ControlApp
         private void OnDestroy()
         {
             StopEthernetDiscovery();
+            CancelRobotDiscovery(shuttingDown: true);
             if (_connectAttemptCoroutine != null)
             {
                 StopCoroutine(_connectAttemptCoroutine);
@@ -2505,6 +2509,7 @@ namespace Reachy.ControlApp
         private void OnApplicationQuit()
         {
             StopEthernetDiscovery();
+            CancelRobotDiscovery(shuttingDown: true);
             StopActedSequence(updateStatus: false, reason: "Application quit", stopLoopingAnimation: false);
             StopLoopingAnimation(updateStatus: false, reason: "Application quit");
             StopVoiceMotionSequence(updateStatus: false, reason: "Application quit");
@@ -2518,6 +2523,7 @@ namespace Reachy.ControlApp
             UpdateEthernetDiscovery();
             UpdateCameraPreview();
             UpdateRobotSpeakerMirrorDiagnostics();
+            UpdateReachySpeakerVolume();
             UpdateLocalAiAgent();
             UpdateManualController();
             UpdateAnimationCreator();
@@ -2586,7 +2592,7 @@ namespace Reachy.ControlApp
                 return;
             }
 
-            if (!_autoReconnectScheduled || _manualDisconnect || ShouldUseEthernetReconnect())
+            if (!_autoReconnectScheduled || _manualDisconnect)
             {
                 return;
             }
@@ -16776,7 +16782,8 @@ namespace Reachy.ControlApp
             float availableWidth = Mathf.Max(160f, Screen.width - (2f * DesignMarginPixels));
             float availableHeight = Mathf.Max(160f, Screen.height - (2f * DesignMarginPixels));
 
-            float designPanelHeight = _collapsed ? DesignCollapsedPanelHeight : DesignExpandedPanelHeight;
+            float designPanelHeight = (_collapsed ? DesignCollapsedPanelHeight : DesignExpandedPanelHeight) +
+                (ShowReachySpeakerVolume ? SpeakerVolumeHeaderHeight : 0f);
             float topBarHeight = DesignViewTopBarHeight;
             float logicalScreenWidth = Screen.width;
 
@@ -16812,6 +16819,13 @@ namespace Reachy.ControlApp
 
             float leftPanelX = logicalMargin;
             float topY = topBarY + topBarHeight + DesignViewTopBarGap;
+            if (ShowReachySpeakerVolume)
+            {
+                float width = Mathf.Min(460f, logicalScreenWidth - 2f * logicalMargin);
+                DrawReachySpeakerVolume(new Rect((logicalScreenWidth - width) / 2f, topY, width,
+                    SpeakerVolumeHeaderHeight - DesignViewTopBarGap));
+                topY += SpeakerVolumeHeaderHeight;
+            }
 
             if (_activeMenuView != RuntimeMenuView.General)
             {
@@ -27307,14 +27321,20 @@ namespace Reachy.ControlApp
             GUILayout.Label("Connection", _titleStyle);
 
             string[] modeOptions = { "Simulation", "Real Robot" };
+            bool modeEnabled = GUI.enabled;
+            GUI.enabled = modeEnabled && !_isConnectAttemptInProgress;
             mode = (ReachyControlMode)GUILayout.Toolbar((int)mode, modeOptions);
+            GUI.enabled = modeEnabled;
 
             DrawEthernetDiscoveryControls();
+            if (mode == ReachyControlMode.RealRobot && !string.IsNullOrEmpty(_robotDiscoveryStatus))
+                GUILayout.Label(_robotDiscoveryStatus);
 
             string host = mode == ReachyControlMode.Simulation ? simulationHost : robotHost;
             int port = mode == ReachyControlMode.Simulation ? simulationPort : robotPort;
 
             GUILayout.BeginHorizontal();
+            GUI.enabled = modeEnabled && !_isConnectAttemptInProgress;
             GUILayout.Label("Host", GUILayout.Width(60f));
             host = GUILayout.TextField(host);
             GUILayout.Label("Port", GUILayout.Width(40f));
@@ -27324,6 +27344,7 @@ namespace Reachy.ControlApp
                 port = parsedPort;
             }
             GUILayout.EndHorizontal();
+            GUI.enabled = modeEnabled;
 
             if (mode == ReachyControlMode.Simulation)
             {
@@ -27342,7 +27363,7 @@ namespace Reachy.ControlApp
                 _isConnectAttemptInProgress &&
                 _connectAttemptMode == mode &&
                 !connectedForSelectedMode;
-            string connectButtonLabel = showAttemptingConnectLabel ? "Attempting to connect..." : "Connect";
+            string connectButtonLabel = showAttemptingConnectLabel ? "Connecting..." : "Connect";
 
             GUILayout.BeginHorizontal();
             if (!connectedForSelectedMode)
@@ -27362,6 +27383,8 @@ namespace Reachy.ControlApp
                     TryStartConnectAttempt("Manual connect", mode, 0.5f, ensureOneUiFrameBeforeConnect: true);
                 }
                 GUI.enabled = previousEnabled;
+                if (_robotDiscoveryCancellation != null && GUILayout.Button("Cancel", GUILayout.Height(30f)))
+                    CancelRobotDiscovery();
             }
             else
             {
@@ -27372,6 +27395,7 @@ namespace Reachy.ControlApp
                     ReachyControlMode disconnectedMode = _connectedMode ?? mode;
                     _manualDisconnect = true;
                     _autoReconnectScheduled = false;
+                    _robotDiscoveryStatus = null;
                     StopActedSequence(
                         updateStatus: false,
                         reason: "Disconnected by UI button.",
@@ -27415,7 +27439,8 @@ namespace Reachy.ControlApp
                 GUI.enabled = !_isConnectAttemptInProgress;
                 if (GUILayout.Button("Recover Now", GUILayout.Height(24f)))
                 {
-                    TryStartConnectAttempt("Manual recovery", mode, 0.5f, ensureOneUiFrameBeforeConnect: true);
+                    TryStartConnectAttempt("Manual recovery", mode, 0.5f, ensureOneUiFrameBeforeConnect: true,
+                        useConfiguredRecovery: true);
                 }
                 GUI.enabled = previousEnabled;
 
@@ -27438,7 +27463,8 @@ namespace Reachy.ControlApp
             {
                 string connectedModeLabel = GetConnectedModeLabel();
                 GUILayout.Label($"Connected mode: {connectedModeLabel}");
-                GUILayout.Label($"Connected endpoint: {_client.ConnectedHost}:{_client.ConnectedPort}");
+                string route = string.IsNullOrEmpty(_connectedNetworkLabel) ? "" : $" via {_connectedNetworkLabel}";
+                GUILayout.Label($"Connected endpoint: {_client.ConnectedHost}:{_client.ConnectedPort}{route}");
                 GUILayout.Label($"Discovered joints: {_client.JointNames.Count}");
                 if (!connectedForSelectedMode)
                 {
@@ -28563,7 +28589,8 @@ namespace Reachy.ControlApp
             SetStatus("Window mode", $"Set fullscreen to desktop resolution {width}x{height}.");
         }
 
-        private bool TryConnectWithAutomation(ReachyControlMode targetMode, string statusHeader, Endpoint? ethernetEndpoint)
+        private bool TryConnectWithAutomation(ReachyControlMode targetMode, string statusHeader, Endpoint? verifiedEndpoint,
+            string discoveryMessage = null)
         {
             if (_client == null)
             {
@@ -28571,24 +28598,26 @@ namespace Reachy.ControlApp
                 return false;
             }
 
-            List<Endpoint> endpoints = ethernetEndpoint.HasValue
-                ? new List<Endpoint> { ethernetEndpoint.Value } : BuildConnectionCandidates(targetMode);
+            List<Endpoint> endpoints = verifiedEndpoint.HasValue
+                ? new List<Endpoint> { verifiedEndpoint.Value } : BuildConnectionCandidates(targetMode);
             LogConnectionEvent(
                 targetMode,
                 "connect-with-automation",
                 $"{statusHeader}: evaluating {endpoints.Count} endpoint candidate(s).");
-            bool allowRestart = !ethernetEndpoint.HasValue && targetMode == ReachyControlMode.RealRobot && allowRestartSignalRecovery;
-            int attempts = ethernetEndpoint.HasValue ? 1 : Math.Max(1, connectAttemptsPerHost);
+            bool allowRestart = !verifiedEndpoint.HasValue && targetMode == ReachyControlMode.RealRobot && allowRestartSignalRecovery;
+            int attempts = verifiedEndpoint.HasValue ? 1 : Math.Max(1, connectAttemptsPerHost);
             double retryDelay = Math.Max(0f, retryDelaySeconds);
             double connectTimeout = Math.Max(0.2f, grpcConnectTimeoutSeconds);
             double postRestartWait = Math.Max(0f, postRestartWaitSeconds);
             int restartPort = targetMode == ReachyControlMode.RealRobot ? robotRestartPort : 0;
 
             var aggregate = new StringBuilder();
+            if (!string.IsNullOrEmpty(discoveryMessage)) aggregate.AppendLine(discoveryMessage);
             foreach (Endpoint endpoint in endpoints)
             {
-                if (ethernetEndpoint.HasValue && ReachyEthernetDiscovery.FindWiredSource(endpoint.Host) == null) continue;
-                if (!TryPrepareEndpointForConnect(targetMode, endpoint, out Endpoint preparedEndpoint, out string prepMessage))
+                Endpoint preparedEndpoint = endpoint;
+                string prepMessage = string.Empty;
+                if (!verifiedEndpoint.HasValue && !TryPrepareEndpointForConnect(targetMode, endpoint, out preparedEndpoint, out prepMessage))
                 {
                     aggregate.AppendLine($"{endpoint.Host}:{endpoint.Port}");
                     aggregate.AppendLine($"Skipped: {prepMessage}");
@@ -28644,6 +28673,9 @@ namespace Reachy.ControlApp
                     _manualDisconnect = false;
                     _autoReconnectScheduled = false;
                     _connectedMode = targetMode;
+                    _connectedNetworkLabel = string.Empty;
+                    PlayerPrefs.SetInt(LastConnectionModeKey, (int)targetMode);
+                    PlayerPrefs.Save();
                     ResetAnimationCreatorLivePreviewState();
                     _nextHealthCheckAt = Time.unscaledTime + Mathf.Max(0.5f, healthCheckIntervalSeconds);
                     if (targetMode == ReachyControlMode.RealRobot)
@@ -28693,7 +28725,8 @@ namespace Reachy.ControlApp
             ReachyControlMode targetMode,
             float reconnectDelayOnFailure,
             bool ensureOneUiFrameBeforeConnect,
-            Endpoint? ethernetEndpoint = null)
+            Endpoint? ethernetEndpoint = null,
+            bool useConfiguredRecovery = false)
         {
             if (_client == null)
             {
@@ -28713,6 +28746,7 @@ namespace Reachy.ControlApp
 
             _manualDisconnect = false;
             _autoReconnectScheduled = false;
+            _initialAutoConnectAttempted = true;
             _isConnectAttemptInProgress = true;
             _connectAttemptMode = targetMode;
             _connectAttemptReconnectDelaySeconds = Mathf.Max(0f, reconnectDelayOnFailure);
@@ -28722,7 +28756,7 @@ namespace Reachy.ControlApp
                 $"{statusHeader}: ensureOneUiFrameBeforeConnect={ensureOneUiFrameBeforeConnect}, reconnectDelayOnFailure={_connectAttemptReconnectDelaySeconds:F2}s.");
             SetStatus(statusHeader, $"Attempting connection to {GetModeLabel(targetMode)}...");
             _connectAttemptCoroutine = StartCoroutine(
-                ConnectAttemptCoroutine(statusHeader, targetMode, ensureOneUiFrameBeforeConnect, ethernetEndpoint));
+                ConnectAttemptCoroutine(statusHeader, targetMode, ensureOneUiFrameBeforeConnect, ethernetEndpoint, useConfiguredRecovery));
             return true;
         }
 
@@ -28730,7 +28764,8 @@ namespace Reachy.ControlApp
             string statusHeader,
             ReachyControlMode targetMode,
             bool ensureOneUiFrameBeforeConnect,
-            Endpoint? ethernetEndpoint)
+            Endpoint? ethernetEndpoint,
+            bool useConfiguredRecovery)
         {
             if (ensureOneUiFrameBeforeConnect)
             {
@@ -28739,9 +28774,71 @@ namespace Reachy.ControlApp
             }
 
             bool connected = false;
+            bool ambiguous = false;
+            bool searched = false;
             try
             {
-                if (!ethernetEndpoint.HasValue || autoDetectEthernetRobot && !_manualDisconnect)
+                if (ethernetEndpoint.HasValue)
+                {
+                    if (autoDetectEthernetRobot && !_manualDisconnect &&
+                        ReachyEthernetDiscovery.FindWiredSource(ethernetEndpoint.Value.Host) != null)
+                    {
+                        connected = TryConnectWithAutomation(targetMode, statusHeader, ethernetEndpoint);
+                        if (connected) _connectedNetworkLabel = "Ethernet";
+                    }
+                }
+                else if (targetMode == ReachyControlMode.RealRobot && !useConfiguredRecovery)
+                {
+                    searched = true;
+                    if (_client.IsConnected)
+                    {
+                        StopEthernetMotion("Switching connection.");
+                        _client.Disconnect();
+                        _connectedMode = null;
+                    }
+                    var endpoints = BuildConnectionCandidates(targetMode);
+                    AddEndpointIfNew(endpoints, PlayerPrefs.GetString(WifiHostKey), PlayerPrefs.GetInt(WifiPortKey, 50055));
+                    string[] hosts = endpoints.Select(endpoint => endpoint.Host).Distinct().ToArray();
+                    int[] ports = endpoints.Select(endpoint => endpoint.Port).Concat(new[] { 50055 }).Distinct().ToArray();
+                    bool preferEthernet = autoDetectEthernetRobot;
+                    _robotDiscoveryStatus = "Checking saved addresses and looking for Reachy on the local network…";
+                    var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(28));
+                    _robotDiscoveryCancellation = cancellation;
+                    var token = cancellation.Token;
+                    var discovery = Task.Run(() => FindRealRobotAsync(hosts, ports, preferEthernet, token));
+                    _robotDiscoveryOperation = discovery;
+                    while (!discovery.IsCompleted) yield return null;
+                    if (ReferenceEquals(_robotDiscoveryCancellation, cancellation))
+                    {
+                        _robotDiscoveryCancellation = null;
+                        _robotDiscoveryOperation = null;
+                        cancellation.Dispose();
+                    }
+                    if (!_manualDisconnect)
+                    {
+                        if (discovery.Status == TaskStatus.RanToCompletion)
+                        {
+                            var result = discovery.Result;
+                            ambiguous = result.Ambiguous;
+                            _robotDiscoveryStatus = result.Message;
+                            if (result.Found) connected = ConnectDiscoveredRobot(statusHeader, result);
+                            else SetStatus("Reachy discovery", result.Message);
+                        }
+                        else
+                        {
+                            // Observe any failure after the worker finishes and keep the UI ready to retry.
+                            _ = discovery.Exception;
+                            _robotDiscoveryStatus = discovery.IsCanceled ? "Reachy discovery timed out." : "Reachy discovery could not finish.";
+                            SetStatus("Reachy discovery", _robotDiscoveryStatus);
+                        }
+                    }
+                    else
+                    {
+                        _ = discovery.Exception;
+                        _robotDiscoveryStatus = "Reachy discovery cancelled.";
+                    }
+                }
+                else
                     connected = TryConnectWithAutomation(targetMode, statusHeader, ethernetEndpoint);
             }
             finally
@@ -28750,9 +28847,10 @@ namespace Reachy.ControlApp
                 _connectAttemptCoroutine = null;
             }
 
-            if (!connected && autoReconnect && !_manualDisconnect)
+            if (!connected && !ambiguous && autoReconnect && !_manualDisconnect)
             {
-                ScheduleAutoReconnect(_connectAttemptReconnectDelaySeconds, targetMode);
+                ScheduleAutoReconnect(searched ? Mathf.Max(8f, _connectAttemptReconnectDelaySeconds) :
+                    _connectAttemptReconnectDelaySeconds, targetMode);
             }
         }
 

@@ -1,6 +1,7 @@
 param(
     [string]$UnityEditorPath = 'C:\Program Files\Unity\Hub\Editor\2021.3.24f1\Editor',
-    [switch]$Live
+    [switch]$Live,
+    [switch]$WifiLive
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path -Parent $PSScriptRoot
@@ -38,6 +39,8 @@ $responsePath = Join-Path $testOutput 'tests.rsp'
 & (Join-Path $UnityEditorPath 'Data\MonoBleedingEdge\bin\mono.exe') `
     (Join-Path $UnityEditorPath 'Data\MonoBleedingEdge\lib\mono\msbuild\Current\bin\Roslyn\csc.exe') "@$responsePath"
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-if ($Live) { & (Join-Path $testOutput 'EthernetDiscoveryTests.exe') --live }
-else { & (Join-Path $testOutput 'EthernetDiscoveryTests.exe') }
+$liveArgs = @()
+if ($Live) { $liveArgs += '--live' }
+if ($WifiLive) { $liveArgs += '--wifi-live' }
+& (Join-Path $testOutput 'EthernetDiscoveryTests.exe') @liveArgs
 exit $LASTEXITCODE

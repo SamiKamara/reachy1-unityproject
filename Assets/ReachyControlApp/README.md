@@ -28,6 +28,20 @@ The UI appears automatically in Play mode.
    - `Single Joint Command` by joint name and goal degree
    - `Preset Poses` with one click (`Neutral Arms`, `T-Pose`, `Tray Holding`, `Hello Pose A`, `Hello Pose B`, `Hello Pose C`, `Hello Pose D`)
 
+## Connect to Reachy over Wi-Fi
+
+Join the PC and Reachy to the same Wi-Fi network, select **Real Robot**, and
+press **Connect**. The app checks configured addresses and looks up Reachy's
+hostname while checking the local Wi-Fi network for the Reachy SDK. The
+connection opens after joint position readback succeeds. The app remembers the
+last connected mode and verified Wi-Fi address on the PC.
+
+With **Watch connection and auto-reconnect** enabled, the app repeats discovery
+after a drop, including when a previously used Ethernet cable is removed. If
+multiple robots answer and none matches a configured address, enter the intended
+robot's address from the result and press **Connect**. The access point must
+allow communication between clients.
+
 ## Automatic Ethernet connection
 
 `Automatically use Reachy on Ethernet` is enabled by default in the Connection panel.
@@ -104,8 +118,9 @@ The robot SDK, camera and audio services must also be running. The discovery sta
 shown in the Connection panel; `Find Reachy on Ethernet` triggers a fresh search.
 
 Validation: run `Tests/run_ethernet_tests.ps1` with Unity 2021.3.24f1 installed, or pass
-`-UnityEditorPath` for another installation. `-Live` also performs read-only discovery
-on this computer's wired networks. Test binaries are written under ignored `Temp/`.
+`-UnityEditorPath` for another installation. `-Live` performs read-only wired
+discovery. `-WifiLive` checks Wi-Fi discovery from a stale lab address. Test
+binaries are written under ignored `Temp/`.
 
 Release packaging can select a tested build directory, for example:
 
@@ -130,14 +145,9 @@ The runtime panel now includes automatic connection recovery:
 - Optional fallback hosts list (comma-separated, supports `host:port`).
 - Preset pose library with one-click pose buttons for both simulation and real robot.
 
-Typical real robot setup:
-
-1. Mode: `Real Robot`.
-2. Set primary robot `Host` (`192.168.1.109`) and `Port` (`50055`) or your robot endpoint.
-3. Keep `Auto-connect` and `Auto-reconnect` enabled.
-4. Set `Attempts/host` to `3` to `5`.
-5. Keep `Fallback ports` including `3972` as backup if your robot exposes that endpoint.
-6. Add fallback hosts if you use multiple network names/IPs.
+For typical Wi-Fi use, select `Real Robot` and press `Connect`. The app fills
+`Host` and `Port` after verification. Use the editable endpoint for a specific
+robot or a custom network setup.
 
 ## Notes
 

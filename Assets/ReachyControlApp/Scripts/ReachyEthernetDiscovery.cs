@@ -19,7 +19,7 @@ namespace Reachy.ControlApp
         // Optional secondary address configured on the robot; DHCP can remain enabled.
         internal const string DirectEthernetFallbackHost = "169.254.42.1";
 
-        internal sealed class WiredAddress
+        internal sealed class LocalAddress
         {
             internal string Name;
             internal int InterfaceIndex;
@@ -34,13 +34,15 @@ namespace Reachy.ControlApp
             internal string InterfaceName;
             internal string Message;
             internal bool Ambiguous;
+            internal bool Wireless;
+            internal bool Routed;
             internal bool Found => !string.IsNullOrEmpty(Host);
         }
 
         private sealed class Candidate
         {
             internal IPAddress Address;
-            internal WiredAddress Local;
+            internal LocalAddress Local;
             internal int Port;
             internal bool TcpReachable;
         }
@@ -48,7 +50,7 @@ namespace Reachy.ControlApp
         internal static async Task<Result> DiscoverAsync(
             string[] hostHints, int[] ports, CancellationToken cancellation)
         {
-            List<WiredAddress> wired = GetWiredAddresses();
+            List<LocalAddress> wired = GetWiredAddresses();
             if (wired.Count == 0)
             {
                 return new Result { Message = "No active Ethernet IPv4 connection. Connect and power on Reachy; discovery retries automatically." };
@@ -76,7 +78,7 @@ namespace Reachy.ControlApp
             }
             cancellation.ThrowIfCancellationRequested();
             foreach (IPAddress address in ReadWindowsNeighbours(wired)) addAddress(address);
-            foreach (WiredAddress local in wired)
+            foreach (LocalAddress local in wired)
                 foreach (IPAddress address in EnumerateSmallSubnet(local)) addAddress(address);
 
             // Check the OS route as well as the subnet: gRPC must actually use Ethernet, not Wi-Fi.
@@ -84,29 +86,20 @@ namespace Reachy.ControlApp
             foreach (IPAddress address in addresses)
             {
                 if (wired.Any(local => local.Address.Equals(address))) continue;
-                WiredAddress source = wired.FirstOrDefault(local => IsPeerInSubnet(local, address) && UsesWiredRoute(local, address));
+                LocalAddress source = wired.FirstOrDefault(local => IsPeerInSubnet(local, address) && UsesLocalRoute(local, address));
                 if (source == null) continue;
                 foreach (int port in ports.Where(port => port > 0 && port <= 65535).Distinct().Take(4))
                     candidates.Add(new Candidate { Address = address, Local = source, Port = port });
             }
 
-            using (var slots = new SemaphoreSlim(32))
+            Result[] results = await ProbeCandidatesAsync(candidates, 32, 250, cancellation);
+            List<Result> robots = results.Where(result => result != null)
+                .GroupBy(result => result.Host).Select(group => group.First()).ToList();
+            if (robots.Count == 1) return robots[0];
+            if (robots.Count > 1)
             {
-                Task<Result>[] probes = candidates.Select(async candidate =>
-                {
-                    await slots.WaitAsync(cancellation);
-                    try { return await ProbeAsync(candidate, cancellation); }
-                    finally { slots.Release(); }
-                }).ToArray();
-                Result[] results = await Task.WhenAll(probes);
-                List<Result> robots = results.Where(result => result != null)
-                    .GroupBy(result => result.Host).Select(group => group.First()).ToList();
-                if (robots.Count == 1) return robots[0];
-                if (robots.Count > 1)
-                {
-                    return new Result { Ambiguous = true, Message = "Multiple Reachy endpoints found on Ethernet: " +
-                        string.Join(", ", robots.Select(robot => robot.Host)) + ". Select the intended robot manually." };
-                }
+                return new Result { Ambiguous = true, Message = "Multiple Reachy endpoints found on Ethernet: " +
+                    string.Join(", ", robots.Select(robot => robot.Host)) + ". Select the intended robot manually." };
             }
 
             string interfaces = string.Join(", ", wired.Select(local => local.Name + ": " + local.Address));
@@ -129,6 +122,117 @@ namespace Reachy.ControlApp
             };
         }
 
+        internal static async Task<Result> DiscoverWifiAsync(
+            string[] hostHints, int[] ports, CancellationToken cancellation)
+        {
+            List<LocalAddress> wifi = GetWifiAddresses();
+            if (wifi.Count == 0)
+                return new Result { Message = "No active Wi-Fi IPv4 connection." };
+
+            var preferred = hostHints.Select(host => IPAddress.TryParse(host, out var address) ? address : null)
+                .Where(address => address != null).Distinct().ToList();
+            int[] verifiedPorts = ports.Concat(new[] { 50055 }).Where(port => port > 0 && port <= 65535)
+                .Distinct().Take(5).ToArray();
+            var tried = new HashSet<(IPAddress, int)>();
+            IEnumerable<Candidate> Candidates(IEnumerable<IPAddress> addresses, IEnumerable<int> candidatePorts)
+            {
+                foreach (IPAddress address in addresses.Distinct())
+                {
+                    if (wifi.Any(local => local.Address.Equals(address))) continue;
+                    LocalAddress localRoute = wifi.FirstOrDefault(local => IsPeerInSubnet(local, address) && UsesLocalRoute(local, address));
+                    if (localRoute == null) continue;
+                    foreach (int port in candidatePorts)
+                        if (tried.Add((address, port)))
+                            yield return new Candidate { Address = address, Local = localRoute, Port = port };
+                }
+            }
+
+            var lookups = Task.WhenAll(hostHints.Concat(new[] { "reachy.local", "reachy" }).Distinct()
+                .Where(host => !string.IsNullOrWhiteSpace(host) && !IPAddress.TryParse(host, out _)).Select(ResolveAsync));
+            Result[] trustedByAddress = await ProbeCandidatesAsync(Candidates(preferred, verifiedPorts), 24, 450, cancellation);
+            Result selected = trustedByAddress.FirstOrDefault(result => result != null);
+            if (selected != null)
+            {
+                selected.Wireless = true;
+                return selected;
+            }
+
+            var addresses = new List<IPAddress>(ReadWindowsNeighbours(wifi));
+            if (await Task.WhenAny(lookups, Task.Delay(900, cancellation)) == lookups)
+                addresses.AddRange((await lookups).SelectMany(answers => answers));
+            cancellation.ThrowIfCancellationRequested();
+            // Scan only the SDK port and (when different) the configured main SDK port on small private Wi-Fi subnets.
+            int[] scanPorts = new[] { 50055, verifiedPorts[0] }.Distinct().ToArray();
+            var candidates = Candidates(addresses, verifiedPorts).Concat(
+                Candidates(wifi.Where(local => IsPrivateIpv4(local.Address))
+                    .SelectMany(local => EnumerateSmallSubnet(local, maxHostMask: 511)), scanPorts)).ToArray();
+            Result[] discovered = await ProbeCandidatesAsync(candidates, 48, 650, cancellation);
+            return SelectWifiResult(discovered);
+        }
+
+        internal static Result SelectWifiResult(IEnumerable<Result> results)
+        {
+            var robots = results.Where(result => result?.Found == true).GroupBy(result => result.Host)
+                .Select(group => group.First()).ToList();
+            if (robots.Count == 1)
+            {
+                robots[0].Wireless = true;
+                return robots[0];
+            }
+            if (robots.Count > 1)
+                return new Result { Ambiguous = true, Message = "Multiple Reachys found on Wi-Fi: " +
+                    string.Join(", ", robots.Select(robot => robot.Host)) + ". Enter the intended Host and press Connect." };
+            return new Result { Message = "No Reachy SDK with live joints responded on this Wi-Fi network. " +
+                "Check that Reachy has joined the same network and its SDK is running. The access point must allow devices to communicate." };
+        }
+
+        internal static async Task<Result> VerifyRoutedEndpointsAsync(
+            string[] hostHints, int[] ports, CancellationToken cancellation)
+        {
+            var wifi = GetWifiAddresses();
+            var localAddresses = new HashSet<IPAddress>(NetworkInterface.GetAllNetworkInterfaces()
+                .SelectMany(adapter => adapter.GetIPProperties().UnicastAddresses).Select(item => item.Address));
+            var lookups = Task.WhenAll(hostHints.Distinct().Take(8).Select(host =>
+                IPAddress.TryParse(host, out var address) ? Task.FromResult(new[] { address }) : ResolveAsync(host)));
+            if (await Task.WhenAny(lookups, Task.Delay(1200, cancellation)) != lookups)
+            {
+                cancellation.ThrowIfCancellationRequested();
+                return null;
+            }
+            var addresses = (await lookups).SelectMany(items => items).Where(address =>
+                address.AddressFamily == AddressFamily.InterNetwork && !IPAddress.IsLoopback(address) && !localAddresses.Contains(address) &&
+                (!IsLinkLocal(address) || FindWiredSource(address.ToString()) != null) &&
+                !wifi.Any(local => IsPeerInSubnet(local, address) && UsesLocalRoute(local, address))).Distinct().Take(8);
+            var checks = from address in addresses
+                         from port in ports.Where(value => value > 0 && value <= 65535).Distinct().Take(4)
+                         select VerifyServiceAsync(address.ToString(), port, "configured network", cancellation);
+            var verified = (await Task.WhenAll(checks)).FirstOrDefault(result => result != null);
+            if (verified != null) verified.Routed = true;
+            return verified;
+        }
+
+        private static bool IsPrivateIpv4(IPAddress address)
+        {
+            var bytes = address.GetAddressBytes();
+            return bytes.Length == 4 && (bytes[0] == 10 || bytes[0] == 172 && bytes[1] >= 16 && bytes[1] <= 31 ||
+                bytes[0] == 192 && bytes[1] == 168);
+        }
+
+        private static async Task<Result[]> ProbeCandidatesAsync(
+            IEnumerable<Candidate> candidates, int concurrency, int tcpTimeoutMs, CancellationToken cancellation)
+        {
+            using (var slots = new SemaphoreSlim(concurrency))
+            {
+                Task<Result>[] probes = candidates.Select(async candidate =>
+                {
+                    await slots.WaitAsync(cancellation);
+                    try { return await ProbeAsync(candidate, tcpTimeoutMs, cancellation); }
+                    finally { slots.Release(); }
+                }).ToArray();
+                return await Task.WhenAll(probes);
+            }
+        }
+
         internal static IEnumerable<NetworkInterface> GetActiveWiredAdapters()
         {
             foreach (NetworkInterface adapter in NetworkInterface.GetAllNetworkInterfaces())
@@ -141,10 +245,16 @@ namespace Reachy.ControlApp
             }
         }
 
-        internal static List<WiredAddress> GetWiredAddresses()
+        internal static List<LocalAddress> GetWiredAddresses() => GetLocalAddresses(GetActiveWiredAdapters());
+
+        private static List<LocalAddress> GetWifiAddresses() => GetLocalAddresses(
+            NetworkInterface.GetAllNetworkInterfaces().Where(adapter => adapter.OperationalStatus == OperationalStatus.Up &&
+                adapter.NetworkInterfaceType == NetworkInterfaceType.Wireless80211));
+
+        private static List<LocalAddress> GetLocalAddresses(IEnumerable<NetworkInterface> adapters)
         {
-            var result = new List<WiredAddress>();
-            foreach (NetworkInterface adapter in GetActiveWiredAdapters())
+            var result = new List<LocalAddress>();
+            foreach (NetworkInterface adapter in adapters)
             {
                 try
                 {
@@ -154,7 +264,7 @@ namespace Reachy.ControlApp
                     foreach (UnicastIPAddressInformation unicast in properties.UnicastAddresses)
                     {
                         if (unicast.Address.AddressFamily != AddressFamily.InterNetwork || IPAddress.IsLoopback(unicast.Address)) continue;
-                        result.Add(new WiredAddress { Name = adapter.Name, InterfaceIndex = ipv4.Index,
+                        result.Add(new LocalAddress { Name = adapter.Name, InterfaceIndex = ipv4.Index,
                             Address = unicast.Address, Mask = unicast.IPv4Mask });
                     }
                 }
@@ -163,10 +273,16 @@ namespace Reachy.ControlApp
             return result;
         }
 
-        internal static WiredAddress FindWiredSource(string host)
+        internal static LocalAddress FindWiredSource(string host)
         {
             if (!IPAddress.TryParse(host, out IPAddress address)) return null;
-            return GetWiredAddresses().FirstOrDefault(local => IsPeerInSubnet(local, address) && UsesWiredRoute(local, address));
+            return GetWiredAddresses().FirstOrDefault(local => IsPeerInSubnet(local, address) && UsesLocalRoute(local, address));
+        }
+
+        internal static LocalAddress FindWifiSource(string host)
+        {
+            if (!IPAddress.TryParse(host, out IPAddress address)) return null;
+            return GetWifiAddresses().FirstOrDefault(local => IsPeerInSubnet(local, address) && UsesLocalRoute(local, address));
         }
 
         [Serializable]
@@ -212,7 +328,7 @@ namespace Reachy.ControlApp
                     }
                     return;
                 }
-                WiredAddress local = ipv4.FirstOrDefault(item => IsPeerInSubnet(item, address) && UsesWiredRoute(item, address));
+                LocalAddress local = ipv4.FirstOrDefault(item => IsPeerInSubnet(item, address) && UsesLocalRoute(item, address));
                 if (local != null && seen.Add(address.ToString()))
                     routes.Add(new SshRoute { host = address.ToString(), source = local.Address.ToString() });
             }
@@ -297,7 +413,7 @@ namespace Reachy.ControlApp
             return bytes.Length == 4 && bytes[0] == 169 && bytes[1] == 254;
         }
 
-        internal static bool IsPeerInSubnet(WiredAddress local, IPAddress remote)
+        internal static bool IsPeerInSubnet(LocalAddress local, IPAddress remote)
         {
             if (remote.AddressFamily != AddressFamily.InterNetwork || local.Mask == null) return false;
             byte[] address = local.Address.GetAddressBytes(), peer = remote.GetAddressBytes(), mask = local.Mask.GetAddressBytes();
@@ -310,12 +426,12 @@ namespace Reachy.ControlApp
             return true;
         }
 
-        internal static IEnumerable<IPAddress> EnumerateSmallSubnet(WiredAddress local)
+        internal static IEnumerable<IPAddress> EnumerateSmallSubnet(LocalAddress local, uint maxHostMask = 255)
         {
             if (local.Mask == null) yield break;
             uint mask = ToNumber(local.Mask), hostMask = ~mask;
             // Never sweep a /16 link-local network or a large shared LAN.
-            if (hostMask < 3 || hostMask > 255 || (hostMask & (hostMask + 1)) != 0) yield break;
+            if (hostMask < 3 || hostMask > maxHostMask || (hostMask & (hostMask + 1)) != 0) yield break;
             uint network = ToNumber(local.Address) & mask;
             for (uint host = 1; host < hostMask; host++)
             {
@@ -335,7 +451,7 @@ namespace Reachy.ControlApp
             return new IPAddress(new[] { (byte)(value >> 24), (byte)(value >> 16), (byte)(value >> 8), (byte)value });
         }
 
-        private static bool UsesWiredRoute(WiredAddress local, IPAddress remote)
+        private static bool UsesLocalRoute(LocalAddress local, IPAddress remote)
         {
             try
             {
@@ -354,7 +470,7 @@ namespace Reachy.ControlApp
             catch { return new IPAddress[0]; }
         }
 
-        private static async Task<Result> ProbeAsync(Candidate candidate, CancellationToken cancellation)
+        private static async Task<Result> ProbeAsync(Candidate candidate, int tcpTimeoutMs, CancellationToken cancellation)
         {
             cancellation.ThrowIfCancellationRequested();
             try
@@ -363,7 +479,7 @@ namespace Reachy.ControlApp
                 {
                     tcp.Client.Bind(new IPEndPoint(candidate.Local.Address, 0));
                     Task connect = tcp.ConnectAsync(candidate.Address, candidate.Port);
-                    Task completed = await Task.WhenAny(connect, Task.Delay(250, cancellation));
+                    Task completed = await Task.WhenAny(connect, Task.Delay(tcpTimeoutMs, cancellation));
                     if (completed != connect)
                     {
                         // Observe the pending connect's exception after the socket is disposed.
@@ -425,7 +541,7 @@ namespace Reachy.ControlApp
         [DllImport("iphlpapi.dll", SetLastError = true)]
         private static extern int GetIpNetTable(IntPtr table, ref int size, bool order);
 
-        private static List<IPAddress> ReadWindowsNeighbours(List<WiredAddress> wired)
+        private static List<IPAddress> ReadWindowsNeighbours(List<LocalAddress> wired)
         {
             var addresses = new List<IPAddress>();
             if (Environment.OSVersion.Platform != PlatformID.Win32NT) return addresses;

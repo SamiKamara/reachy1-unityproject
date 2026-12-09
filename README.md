@@ -35,7 +35,9 @@ This project was developed as part of the HTI.460 course, Social Robots: Design,
 6. In the `AI` view, select Local or Online AI and turn on `Enable AI`. Online AI requires an OpenAI API key with available credit. Reachy greets you when speech feedback is enabled. The Emotion Reactions persona stays silent.
 7. You are ready to go! It's recommended to start with these features if you are a beginner: `AI Modes`, `Animations & Poses`, `Chit Chat`.
 
-Automatic Ethernet discovery is enabled by default and takes priority at startup.
+In **Real Robot** mode, **Connect** checks the saved address and finds Reachy on
+the local Wi-Fi network if its address has changed. A verified Ethernet route
+is preferred when automatic Ethernet discovery is enabled.
 The app waits for a Reachy on the cable and verifies joint positions before connecting.
 For a trusted Reachy 2023, it checks live ROS joint data and can recover a missing SDK controller.
 Direct PC-to-robot cables are supported when the Ethernet IP configuration is compatible;
@@ -80,6 +82,11 @@ require running any separate `Install GRPC` step before the project compiles.
 | Manual Control | Gamepad or keyboard-driven manual control with joint sliders, base driving, camera preview, and a live motion visualizer. |
 | Teleoperation (VR) | ⚠️ Reserved tab with no dedicated workflow implemented yet. ⚠️ |
 | Connections | Runtime connection and sidecar settings for robot host and port, microphone input, TTS mirroring, SSH helper setup, and recovery automation. |
+
+When connected to a real Reachy with robot speaker output enabled, **Reachy
+speaker volume** appears at the top of **General**, **AI**, and **AI Modes**.
+The shared slider adjusts the robot's speaker from 0% (muted) to 100%, including
+during playback.
 
 ## Gallery
 
