@@ -5,6 +5,7 @@ Local Reachy voice-agent sidecar.
 Endpoints used by Unity:
 - GET  /intent
 - POST /speak
+- POST /reachy-clip
 - POST /stop
 - POST /help
 
@@ -30,6 +31,7 @@ import logging
 import os
 import queue
 import re
+import select
 import shlex
 import shutil
 import subprocess
@@ -3492,23 +3494,37 @@ class TTS:
             self.state.log("warn", f"Reachy speaker unavailable, falling back to PC. {message}")
         return self._play_wav_bytes_with_subprocess(audio_bytes, text)
 
-    def _play_wav_on_reachy(self, audio_bytes: bytes) -> tuple[bool, str]:
+    def _play_wav_on_reachy(self, audio_bytes: bytes, *, clip_cancelled=None) -> tuple[bool, str]:
+        # A clip belongs to its Unity request, independently of speech and its interrupt queue.
+        is_clip = clip_cancelled is not None
+        duration = self._estimate_wav_duration_seconds(audio_bytes)
         try:
+            if is_clip and clip_cancelled():
+                return False, "Clip stopped."
             with connect_reachy_ssh(
                 str(self.config["reachy_mic_ssh_host"]),
                 int(self.config.get("reachy_mic_ssh_port", DEFAULT_REACHY_MIC_SSH_PORT)),
                 str(self.config.get("reachy_mic_ssh_user", DEFAULT_REACHY_MIC_SSH_USER)),
                 str(self.config.get("reachy_mic_ssh_password", DEFAULT_REACHY_MIC_SSH_PASSWORD)),
+                timeout=1.5 if is_clip else 4.0,
             ) as client:
                 stdin, _, _ = client.exec_command(REACHY_SPEAKER_PLAYBACK_COMMAND, timeout=4.0)
                 channel = stdin.channel
-                deadline = time.monotonic() + self._estimate_wav_duration_seconds(audio_bytes) + 8.0
+                started = time.monotonic()
+                deadline = started + duration + 8.0
                 offset = 0
                 error = bytearray()
                 while not channel.exit_status_ready() and time.monotonic() < deadline:
                     if self.stop_event.is_set():
                         return False, "TTS stopped."
-                    if self.interrupt_event.is_set():
+                    if is_clip:
+                        if clip_cancelled():
+                            return False, "Clip stopped."
+                        # Limit queued audio so stopping a long animation also stops its sound.
+                        if offset * duration > (time.monotonic() - started + 0.35) * len(audio_bytes):
+                            time.sleep(0.02)
+                            continue
+                    elif self.interrupt_event.is_set():
                         self.interrupt_event.clear()
                         return False, "TTS interrupted."
                     if channel.recv_stderr_ready():
@@ -3525,7 +3541,7 @@ class TTS:
                 if not channel.exit_status_ready():
                     return False, "Reachy speaker playback timed out."
                 if channel.recv_exit_status() == 0 and offset == len(audio_bytes):
-                    return True, "TTS spoke on Reachy."
+                    return True, ("Clip played on Reachy." if is_clip else "TTS spoke on Reachy.")
                 if channel.recv_stderr_ready():
                     error.extend(channel.recv_stderr(4096))
                 return False, error.decode("utf-8", errors="replace").strip() or "Reachy speaker playback failed."
@@ -4333,7 +4349,6 @@ class ReachyRemoteMicrophoneStream:
         self._device_name = device_name
         # The ArrayUAC10 firmware exposes the processed speech signal first in its six-channel stream.
         self._capture_channels = 6 if "arrayuac10" in f"{device_spec} {device_name}".casefold() else 1
-        self._last_error = ""
         self.state.log(
             "info",
             f"Reachy microphone resolved device: spec={device_spec}; label={device_name or 'n/a'}; backend={backend_name}.",
@@ -4479,7 +4494,6 @@ class ReachyRemoteMicrophoneStream:
                 if not chunk:
                     break
                 last_frame_at = time.monotonic()
-                self._available = True
                 pending.extend(chunk)
                 self._flush_capture_chunks(pending)
                 continue
@@ -4516,7 +4530,6 @@ class ReachyRemoteMicrophoneStream:
             raise RuntimeError(f"{backend_name} capture start failed: {exc}") from exc
 
         self._set_active_process(proc)
-        self._available = True
 
     def _drain_subprocess_stdout(self) -> None:
         proc = None
@@ -4530,7 +4543,6 @@ class ReachyRemoteMicrophoneStream:
             chunk = proc.stdout.read(max(512, self.bytes_per_chunk))
             if not chunk:
                 break
-            self._available = True
             pending.extend(chunk)
             self._flush_capture_chunks(pending)
 
@@ -4548,6 +4560,9 @@ class ReachyRemoteMicrophoneStream:
     def _flush_capture_chunks(self, pending: bytearray) -> None:
         capture_bytes = self.bytes_per_chunk * self._capture_channels
         while len(pending) >= capture_bytes:
+            # Keep PC fallback active across retries until the robot delivers a complete frame.
+            self._available = True
+            self._last_error = ""
             frame = bytes(pending[:capture_bytes])
             del pending[:capture_bytes]
             if self._capture_channels > 1:
@@ -4692,9 +4707,8 @@ class HybridAudioInput:
             reachy_enabled = False
         elif requested_mode == "reachy":
             if reachy_capture_unavailable:
-                # Keep the remote capture retry loop alive, but temporarily blend in the PC mic
-                # so a busy or wedged robot capture device does not silence the whole STT path.
-                effective_mode = "blend"
+                # Retry remote capture in the background while using the PC microphone.
+                effective_mode = "pc"
                 local_enabled = True
                 reachy_enabled = True
             else:
@@ -8501,6 +8515,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+        if path == "/reachy-clip":
+            self._play_reachy_clip()
+            return
         payload = self._read_json()
         if payload is None:
             return
@@ -8630,6 +8647,38 @@ class Handler(BaseHTTPRequestHandler):
 
     def log_message(self, fmt, *args):
         logging.debug("%s - %s", self.address_string(), fmt % args)
+
+    def _play_reachy_clip(self) -> None:
+        # Unity owns PC fallback and repeats. Keep this request open for one playback
+        # so stopping the sequence can cancel it without interrupting unrelated speech.
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            length = 0
+        if not 44 < length <= 16 * 1024 * 1024 or self.headers.get_content_type() != "audio/wav":
+            self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "message": "Expected a WAV clip up to 16 MiB."})
+            return
+        audio = self.rfile.read(length)
+        if len(audio) != length or self.app.tts._estimate_wav_duration_seconds(audio) <= 0:
+            self._send(HTTPStatus.BAD_REQUEST, {"ok": False, "message": "Invalid WAV clip."})
+            return
+        host = self.headers.get("X-Reachy-Host", "")
+
+        def route_available():
+            return self.app.tts.prefers_reachy_speaker() and host == self.app.config.get("reachy_mic_ssh_host")
+
+        if not route_available():
+            self._send(HTTPStatus.CONFLICT, {"ok": False, "message": "Reachy speaker route is inactive."})
+            return
+
+        def disconnected():
+            # The entire request body has been consumed. Readability now indicates client disconnect.
+            return bool(select.select([self.connection], [], [], 0)[0])
+
+        ok, message = self.app.tts._play_wav_on_reachy(
+            audio, clip_cancelled=lambda: not route_available() or disconnected())
+        if not disconnected():
+            self._send(HTTPStatus.OK if ok else HTTPStatus.SERVICE_UNAVAILABLE, {"ok": ok, "message": message})
 
     def _read_json(self) -> dict | None:
         try:

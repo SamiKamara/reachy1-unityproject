@@ -1428,7 +1428,7 @@ namespace Reachy.ControlApp
         private Coroutine _connectAttemptCoroutine;
         private Coroutine _actedSequenceCoroutine;
         private string _activeActedSequenceName = string.Empty;
-        private bool _actedSequenceRequestingTtsSidecar;
+        private bool _actedSequenceNeedsSidecar;
         private bool _actedSequenceSpeechInProgress;
         private Coroutine _loopingAnimationCoroutine;
         private string _activeLoopingAnimationName = string.Empty;
@@ -1568,7 +1568,9 @@ namespace Reachy.ControlApp
         private AudioClip _angryAudioClip;
         private readonly Dictionary<UiModeAudioCue, AudioClip> _uiModeAudioClips =
             new Dictionary<UiModeAudioCue, AudioClip>();
-        private int _robotSpeakerAudioMirrorRequestVersion;
+        private int _clipPlaybackVersion;
+        private UnityWebRequest _activeClipRequest;
+        private string _activeClipRelayStopEndpoint;
         private bool _localAiMicTestRecording;
         private bool _localAiMicTestButtonHeld;
         private float _speechDrivenEstimatedVoiceOutputUntil;
@@ -1645,7 +1647,7 @@ namespace Reachy.ControlApp
         private Task<MicrophoneRoutingUpdateResult> _microphoneRoutingTask;
         private Task<SidecarProbeResult> _microphoneRoutingHealthProbeTask;
         private string _microphoneRoutingStatus =
-            "PC mic works exactly like before. Blend mode adds Reachy's mic only while a real robot session is active.";
+            "Waiting for microphone routing.";
         private string _microphoneRoutingLastEndpoint = string.Empty;
         private string _microphoneRoutingLastPayloadKey = string.Empty;
         private string _microphoneRoutingLastAppliedKey = string.Empty;
@@ -4826,8 +4828,11 @@ namespace Reachy.ControlApp
 
             bool sidecarNeedsDeactivation = _localAiAgentSidecarReady && _sidecarAiMayBeActive &&
                 !(localAiAgentAutoStopAutoStartedSidecarOnDisable && _localAiAgentSidecarStartedByUi);
+            // Prepare playback before the first pose. The sidecar starts with recognition inactive.
+            bool prepareClips = _activeMenuView == RuntimeMenuView.AnimationsAndPoses && PreferReachySpeaker;
             UpdateLocalAiAgentSidecarStartup(
-                aiEnabledNow || _actedSequenceRequestingTtsSidecar || IsOzModeViewSelected() || sidecarNeedsDeactivation);
+                aiEnabledNow || _actedSequenceNeedsSidecar || prepareClips || IsOzModeViewSelected() || sidecarNeedsDeactivation);
+            ConsumeMicrophoneRoutingTaskIfReady();
             bool modeApplied = UpdateSidecarAiMode(aiEnabledNow);
             bool bridgeShouldBeEnabled = aiEnabledNow && modeApplied;
             if (_aiSessionReady && !bridgeShouldBeEnabled && _chitChatAwaitingResponse)
@@ -5679,7 +5684,7 @@ namespace Reachy.ControlApp
                 _onlineAiLastValidationFailure = incomingIntent.validation_message ?? string.Empty;
                 if (replyAlreadySpoken)
                 {
-                    bool mirrorActive = localAiAgentMirrorTtsToRobotSpeaker && IsRealRobotSessionActive();
+                    bool mirrorActive = PreferReachySpeaker;
                     string replySummary = string.IsNullOrWhiteSpace(incomingIntent.reply_text)
                         ? "(empty)"
                         : NormalizeLogText(incomingIntent.reply_text);
@@ -6367,7 +6372,7 @@ namespace Reachy.ControlApp
         {
             return new MicrophoneRoutingPayload
             {
-                prefer_reachy_speaker = ShouldUseSidecarReachySpeaker(),
+                prefer_reachy_speaker = PreferReachySpeaker,
                 audio_source_mode = GetConnectionMicrophoneSourceModeConfigValue(),
                 audio_input_device_name = localAiAgentPreferredMicrophoneDeviceName ?? string.Empty,
                 prefer_non_virtual_input_device = localAiAgentIgnoreVirtualMicrophones,
@@ -6418,7 +6423,7 @@ namespace Reachy.ControlApp
 
         private bool ShouldSuppressOnlinePartialReplyStreamingForRobotMirror()
         {
-            return localAiAgentMirrorTtsToRobotSpeaker && IsRealRobotSessionActive();
+            return PreferReachySpeaker;
         }
 
         private bool ShouldEnableSidecarOnlinePartialReplyStreaming()
@@ -6483,7 +6488,6 @@ namespace Reachy.ControlApp
 
         private void UpdateRemoteMicrophoneRouting()
         {
-            ConsumeMicrophoneRoutingTaskIfReady();
             ConsumeMicrophoneRoutingHealthProbeIfReady();
 
             if (!_localAiAgentSidecarReady)
@@ -6515,7 +6519,9 @@ namespace Reachy.ControlApp
                 return;
             }
 
-            if (_microphoneRoutingTask != null)
+            // /online-ai-mode also applies the route. Serialize changes so an old host
+            // cannot overwrite a newer selection after reconnecting or switching modes.
+            if (_microphoneRoutingTask != null || _sidecarAiModeTask != null)
             {
                 return;
             }
@@ -8280,23 +8286,22 @@ namespace Reachy.ControlApp
 
         private static ConnectionMicrophoneSourceMode ParseConnectionMicrophoneSourceMode(string value)
         {
-            string normalized = string.IsNullOrWhiteSpace(value)
-                ? "blend"
-                : value.Trim().ToLowerInvariant();
+            string normalized = (value ?? string.Empty).Trim().ToLowerInvariant();
             switch (normalized)
             {
                 case "pc":
                 case "pc_only":
                 case "local":
                 case "local_only":
+                case "computer":
                     return ConnectionMicrophoneSourceMode.PcOnly;
-                case "reachy":
-                case "robot":
-                case "reachy_only":
-                case "robot_only":
-                    return ConnectionMicrophoneSourceMode.ReachyOnly;
-                default:
+                case "blend":
+                case "both":
+                case "mixed":
+                case "mix":
                     return ConnectionMicrophoneSourceMode.Blend;
+                default:
+                    return ConnectionMicrophoneSourceMode.ReachyOnly;
             }
         }
 
@@ -8306,10 +8311,10 @@ namespace Reachy.ControlApp
             {
                 case ConnectionMicrophoneSourceMode.PcOnly:
                     return "pc";
-                case ConnectionMicrophoneSourceMode.ReachyOnly:
-                    return "reachy";
-                default:
+                case ConnectionMicrophoneSourceMode.Blend:
                     return "blend";
+                default:
+                    return "reachy";
             }
         }
 
@@ -8345,10 +8350,10 @@ namespace Reachy.ControlApp
             {
                 if (localAiAgentConnectionMicrophoneSourceMode == ConnectionMicrophoneSourceMode.PcOnly)
                 {
-                    return "PC mic only. Behavior is identical to the current version while no real robot session is active.";
+                    return "Only the PC microphone is selected.";
                 }
 
-                return "No real robot session is active. The sidecar falls back to the PC mic path exactly like before.";
+                return "Using the PC mic until a real robot is connected.";
             }
 
             if (!string.IsNullOrWhiteSpace(_microphoneRoutingStatus))
@@ -12141,7 +12146,7 @@ namespace Reachy.ControlApp
                 return true;
             }
 
-            if (Time.unscaledTime < _sidecarAiModeRetryAt)
+            if (_microphoneRoutingTask != null || Time.unscaledTime < _sidecarAiModeRetryAt)
             {
                 return false;
             }
@@ -12154,6 +12159,7 @@ namespace Reachy.ControlApp
             }
 
             _sidecarAiModeStatus = active ? $"Applying {GetCurrentAiModeLabel()}..." : "Pausing AI...";
+            _microphoneRoutingLastAppliedKey = string.Empty;
             _sidecarAiModeRequestKey = key;
             _sidecarAiModeRequestActive = active;
             _sidecarAiMayBeActive |= active;
@@ -14110,8 +14116,7 @@ namespace Reachy.ControlApp
 
         private void UpdateRobotSpeakerMirrorDiagnostics()
         {
-            ReachyControlMode activeMode = _connectedMode ?? mode;
-            if (!localAiAgentMirrorTtsToRobotSpeaker || activeMode != ReachyControlMode.RealRobot)
+            if (!PreferReachySpeaker)
             {
                 ResetRobotSpeakerMirrorProbeState("Robot speaker mirror idle.");
                 return;
@@ -14130,6 +14135,8 @@ namespace Reachy.ControlApp
                 _robotSpeakerProbeRequestedPort != requestedPort;
             if (targetChanged)
             {
+                // Discard any result still pending for the previously connected robot.
+                _robotSpeakerProbeTask = null;
                 _robotSpeakerProbeHost = host;
                 _robotSpeakerProbeRequestedPort = requestedPort;
                 _robotSpeakerProbeHasResult = false;
@@ -14904,8 +14911,7 @@ namespace Reachy.ControlApp
 
         private string BuildRobotSpeakerTtsMirrorEndpoint()
         {
-            ReachyControlMode activeMode = _connectedMode ?? mode;
-            if (!localAiAgentMirrorTtsToRobotSpeaker || activeMode != ReachyControlMode.RealRobot || ShouldUseSidecarReachySpeaker())
+            if (!PreferReachySpeaker || ShouldUseSidecarReachySpeaker())
             {
                 return string.Empty;
             }
@@ -14926,9 +14932,11 @@ namespace Reachy.ControlApp
             return BuildRobotSpeakerTtsMirrorEndpointPreview();
         }
 
+        private bool PreferReachySpeaker => localAiAgentMirrorTtsToRobotSpeaker && IsRealRobotSessionActive();
+
         private bool ShouldUseSidecarReachySpeaker()
         {
-            if (!localAiAgentMirrorTtsToRobotSpeaker || !IsRealRobotSessionActive())
+            if (!PreferReachySpeaker)
             {
                 return false;
             }
@@ -14943,54 +14951,6 @@ namespace Reachy.ControlApp
                    string.Equals(ttsEndpoint, sidecarSpeakEndpoint, StringComparison.OrdinalIgnoreCase);
         }
 
-        private string BuildRobotSpeakerAudioMirrorEndpoint()
-        {
-            ReachyControlMode activeMode = _connectedMode ?? mode;
-            if (!localAiAgentMirrorTtsToRobotSpeaker || activeMode != ReachyControlMode.RealRobot)
-            {
-                return string.Empty;
-            }
-
-            if (HasResolvedRobotSpeakerProbeForCurrentTarget())
-            {
-                if (!string.IsNullOrWhiteSpace(_robotSpeakerResolvedAudioEndpoint))
-                {
-                    return _robotSpeakerResolvedAudioEndpoint;
-                }
-
-                if (_robotSpeakerProbeHasResult)
-                {
-                    return string.Empty;
-                }
-            }
-
-            return BuildRobotSpeakerMirrorEndpointPreview(RobotSpeakerAudioMirrorPath);
-        }
-
-        private string BuildRobotSpeakerAudioStopEndpoint()
-        {
-            ReachyControlMode activeMode = _connectedMode ?? mode;
-            if (!localAiAgentMirrorTtsToRobotSpeaker || activeMode != ReachyControlMode.RealRobot)
-            {
-                return string.Empty;
-            }
-
-            if (HasResolvedRobotSpeakerProbeForCurrentTarget())
-            {
-                if (!string.IsNullOrWhiteSpace(_robotSpeakerResolvedStopEndpoint))
-                {
-                    return _robotSpeakerResolvedStopEndpoint;
-                }
-
-                if (_robotSpeakerProbeHasResult)
-                {
-                    return string.Empty;
-                }
-            }
-
-            return BuildRobotSpeakerMirrorEndpointPreview(RobotSpeakerStopPath);
-        }
-
         private bool HasResolvedRobotSpeakerProbeForCurrentTarget()
         {
             string host = GetRobotSpeakerMirrorHost();
@@ -15002,7 +14962,7 @@ namespace Reachy.ControlApp
 
         private string GetRobotSpeakerMirrorHost()
         {
-            string host = (robotHost ?? string.Empty).Trim();
+            string host = GetReachyMicrophoneTargetHost();
             if (string.IsNullOrWhiteSpace(host))
             {
                 return string.Empty;
@@ -15357,7 +15317,7 @@ namespace Reachy.ControlApp
                 string prefix = usingFallbackPort
                     ? $"Voice sidecar fallback is reachable on port {resolvedPort}."
                     : $"Voice sidecar is reachable on port {resolvedPort}.";
-                return $"{prefix} Using it for TTS-only mirroring; audio clip mirroring still needs reachy_robot_speaker_server.py.";
+                return $"{prefix} This optional relay supports speech only.";
             }
 
             return $"A health endpoint is reachable on port {resolvedPort}, but it does not look like a supported robot speaker service.";
@@ -15393,12 +15353,17 @@ namespace Reachy.ControlApp
             ReachyControlMode activeMode = _connectedMode ?? mode;
             if (!localAiAgentMirrorTtsToRobotSpeaker)
             {
-                return "Robot speaker mirroring is disabled.";
+                return "Speech and animation sounds use the PC speaker.";
             }
 
             if (activeMode != ReachyControlMode.RealRobot)
             {
-                return "Robot speaker mirroring activates only in Real Robot mode.";
+                return "Speech and animation sounds use the PC speaker in simulation.";
+            }
+
+            if (ShouldUseSidecarReachySpeaker())
+            {
+                return "Speech and animation sounds prefer Reachy over SSH, with PC fallback.";
             }
 
             if (!string.IsNullOrWhiteSpace(_robotSpeakerMirrorStatus))
@@ -16346,7 +16311,7 @@ namespace Reachy.ControlApp
                 config.audio_input_device_name = localAiAgentPreferredMicrophoneDeviceName ?? string.Empty;
                 config.prefer_non_virtual_input_device = localAiAgentIgnoreVirtualMicrophones;
                 config.audio_source_mode = GetConnectionMicrophoneSourceModeConfigValue();
-                config.prefer_reachy_speaker = ShouldUseSidecarReachySpeaker();
+                config.prefer_reachy_speaker = PreferReachySpeaker;
                 config.reachy_mic_robot_connected = IsRealRobotSessionActive();
                 config.reachy_mic_ssh_host = GetReachyMicrophoneTargetHost();
                 config.reachy_mic_ssh_port = DefaultReachyMicrophoneSshPort;
@@ -18272,10 +18237,23 @@ namespace Reachy.ControlApp
             return _activeMenuView == RuntimeMenuView.OzMode;
         }
 
+        private bool IsSidecarAudioReady()
+        {
+            if (!_localAiAgentSidecarReady || _sidecarAiModeTask != null || _microphoneRoutingTask != null ||
+                string.IsNullOrEmpty(_microphoneRoutingLastAppliedKey))
+            {
+                return false;
+            }
+
+            string intent = string.IsNullOrWhiteSpace(localAiAgentEndpoint)
+                ? VoiceAgentBridge.DefaultEndpoint : localAiAgentEndpoint.Trim();
+            return TryBuildSiblingEndpoint(intent, SidecarMicrophoneSourcePath, out string endpoint) &&
+                   _microphoneRoutingLastAppliedKey == BuildMicrophoneRoutingPayloadKey(endpoint, BuildMicrophoneRoutingPayload());
+        }
+
         private bool IsSidecarReadyForOzSpeech()
         {
-            return _localAiAgentSidecarReady && !_sidecarAiMayBeActive &&
-                   _sidecarAiModeAppliedKey != null && _sidecarAiModeTask == null;
+            return IsSidecarAudioReady() && !_sidecarAiMayBeActive && _sidecarAiModeAppliedKey != null;
         }
 
         private void AppendOzModeHistory(string speaker, string text)
@@ -18812,7 +18790,7 @@ namespace Reachy.ControlApp
 
             if (ShouldActedSequenceTrackLocalTtsPlayback())
             {
-                _actedSequenceRequestingTtsSidecar = true;
+                _actedSequenceNeedsSidecar = true;
                 if (!IsSidecarReadyForOzSpeech())
                 {
                     string preparingMessage =
@@ -20462,7 +20440,7 @@ namespace Reachy.ControlApp
 
             if (happyClip != null)
             {
-                PlayActedSequenceOneShotAudio(happyClip);
+                PlayActedSequenceAudio(happyClip);
             }
 
             yield return new WaitForSecondsRealtime(d1 + 0.8f);
@@ -20511,7 +20489,7 @@ namespace Reachy.ControlApp
 
             if (sadClip != null)
             {
-                PlayActedSequenceOneShotAudio(sadClip);
+                PlayActedSequenceAudio(sadClip);
             }
 
             yield return new WaitForSecondsRealtime(d1 + 0.8f);
@@ -20560,7 +20538,7 @@ namespace Reachy.ControlApp
 
             if (curiousClip != null)
             {
-                PlayActedSequenceOneShotAudio(curiousClip);
+                PlayActedSequenceAudio(curiousClip);
             }
 
             yield return new WaitForSecondsRealtime(d1 + 0.45f);
@@ -20632,7 +20610,7 @@ namespace Reachy.ControlApp
 
             if (boredClip != null)
             {
-                PlayActedSequenceOneShotAudio(boredClip);
+                PlayActedSequenceAudio(boredClip);
             }
 
             yield return new WaitForSecondsRealtime(d1 + 0.55f);
@@ -20704,7 +20682,7 @@ namespace Reachy.ControlApp
 
             if (thinkingClip != null)
             {
-                PlayActedSequenceOneShotAudio(thinkingClip);
+                PlayActedSequenceAudio(thinkingClip);
             }
 
             yield return new WaitForSecondsRealtime(d1 + 0.45f);
@@ -20769,7 +20747,7 @@ namespace Reachy.ControlApp
 
             if (angryClip != null)
             {
-                PlayActedSequenceOneShotAudio(angryClip);
+                PlayActedSequenceAudio(angryClip);
             }
 
             yield return new WaitForSecondsRealtime(Mathf.Max(0.3f, d1 * 0.85f));
@@ -20818,10 +20796,10 @@ namespace Reachy.ControlApp
                 ? ReachyIntroductionDefaultSpeechText
                 : speechText.Trim();
 
-            if (ShouldActedSequencePrepareLocalTtsSidecar())
+            if (ShouldActedSequenceTrackLocalTtsPlayback())
             {
-                _actedSequenceRequestingTtsSidecar = true;
-                if (!_localAiAgentSidecarReady)
+                _actedSequenceNeedsSidecar = true;
+                if (!IsSidecarAudioReady())
                 {
                     string preparingMessage =
                         $"Waiting for local TTS service before running '{sequenceName}'.";
@@ -20830,14 +20808,12 @@ namespace Reachy.ControlApp
                 }
 
                 float ttsReadyDeadline = Time.unscaledTime + localAiAgentSidecarStartupTimeoutSeconds;
-                while (!_localAiAgentSidecarReady && Time.unscaledTime < ttsReadyDeadline)
+                while (!IsSidecarAudioReady() && Time.unscaledTime < ttsReadyDeadline)
                 {
-                    UpdateLocalAiAgentSidecarStartup(enableRequested: true);
                     yield return null;
                 }
 
-                UpdateLocalAiAgentSidecarStartup(enableRequested: true);
-                if (!_localAiAgentSidecarReady)
+                if (!IsSidecarAudioReady())
                 {
                     string sidecarDetail = string.IsNullOrWhiteSpace(_localAiAgentSidecarStatus)
                         ? $"Timed out waiting for local TTS after {localAiAgentSidecarStartupTimeoutSeconds:F1}s."
@@ -21107,20 +21083,7 @@ namespace Reachy.ControlApp
                 yield break;
             }
 
-            bool startedAudio = TryStartActedSequenceLoopAudio(sleepClip, out string audioStartMessage);
-            if (!startedAudio)
-            {
-                StopLoopingAnimation(
-                    updateStatus: false,
-                    reason: $"Interrupted because acted sequence '{sequenceName}' could not start its audio.");
-                string blockedMessage =
-                    $"Acted sequence '{sequenceName}' could not start loop audio. {audioStartMessage}";
-                LogRuntimeEvent("acted-sequence", "blocked", blockedMessage, "WARN");
-                ClearActedSequenceState();
-                SetStatus("Acted sequence failed", blockedMessage);
-                yield break;
-            }
-
+            PlayActedSequenceAudio(sleepClip, loop: true);
             LogRuntimeEvent(
                 "acted-sequence",
                 "audio-started",
@@ -21153,20 +21116,6 @@ namespace Reachy.ControlApp
                     ClearActedSequenceState();
                     SetStatus("Acted sequence stopped", stoppedMessage);
                     yield break;
-                }
-
-                if (_actedSequenceAudioSource != null)
-                {
-                    if (_actedSequenceAudioSource.clip != sleepClip)
-                    {
-                        _actedSequenceAudioSource.clip = sleepClip;
-                    }
-
-                    _actedSequenceAudioSource.loop = true;
-                    if (!_actedSequenceAudioSource.isPlaying)
-                    {
-                        _actedSequenceAudioSource.Play();
-                    }
                 }
 
                 yield return null;
@@ -21410,10 +21359,10 @@ namespace Reachy.ControlApp
 
         private void ClearActedSequenceState()
         {
-            StopActedSequenceLoopAudio(clearClip: false);
+            StopActedSequenceAudio();
             _actedSequenceCoroutine = null;
             _activeActedSequenceName = string.Empty;
-            _actedSequenceRequestingTtsSidecar = false;
+            _actedSequenceNeedsSidecar = false;
             _actedSequenceSpeechInProgress = false;
             ResetManualControllerActedSequenceLockState();
         }
@@ -21455,11 +21404,6 @@ namespace Reachy.ControlApp
             }
 
             return neutralSent;
-        }
-
-        private bool ShouldActedSequencePrepareLocalTtsSidecar()
-        {
-            return localAiAgentAutoStartSidecar && ShouldActedSequenceTrackLocalTtsPlayback();
         }
 
         private bool ShouldActedSequenceTrackLocalTtsPlayback()
@@ -21884,23 +21828,34 @@ namespace Reachy.ControlApp
             }
         }
 
-        private void PlayActedSequenceOneShotAudio(AudioClip clip)
+        private void PlayActedSequenceAudio(AudioClip clip, bool loop = false)
         {
+            StopActedSequenceAudio();
             if (clip == null)
             {
                 return;
             }
 
-            EnsureActedSequenceAudioSource();
-            if (_actedSequenceAudioSource == null)
+            if (PreferReachySpeaker)
             {
-                return;
+                byte[] wav = EncodeAudioClipToWav(clip, out string error);
+                if (wav != null)
+                {
+                    _actedSequenceNeedsSidecar = true;
+                    StartCoroutine(PlayReachyClipCoroutine(clip, wav, loop, _clipPlaybackVersion));
+                    return;
+                }
+                LogRuntimeEvent("robot-speaker", "clip-encode-failed", error, "WARN");
             }
+            PlayLocalClip(clip, loop);
+        }
 
-            _actedSequenceAudioSource.Stop();
-            _actedSequenceAudioSource.loop = false;
-            _actedSequenceAudioSource.PlayOneShot(clip);
-            StartRobotSpeakerAudioMirrorIfAvailable(clip, clip.name, loop: false, interrupt: true);
+        private void PlayLocalClip(AudioClip clip, bool loop)
+        {
+            EnsureActedSequenceAudioSource();
+            _actedSequenceAudioSource.clip = clip;
+            _actedSequenceAudioSource.loop = loop;
+            _actedSequenceAudioSource.Play();
         }
 
         private void EnsureActedSequenceAudioSource()
@@ -21914,7 +21869,7 @@ namespace Reachy.ControlApp
             for (int i = 0; i < audioSources.Length; i++)
             {
                 AudioSource candidate = audioSources[i];
-                if (candidate != null && candidate != _localAiMicTestAudioSource)
+                if (candidate != null && candidate != _localAiMicTestAudioSource && candidate != _uiModeFeedbackAudioSource)
                 {
                     _actedSequenceAudioSource = candidate;
                     break;
@@ -21931,148 +21886,107 @@ namespace Reachy.ControlApp
             _actedSequenceAudioSource.spatialBlend = 0f;
         }
 
-        private bool TryStartActedSequenceLoopAudio(AudioClip clip, out string message)
+        private IEnumerator PlayReachyClipCoroutine(AudioClip clip, byte[] wav, bool loop, int version)
         {
-            message = string.Empty;
-            if (clip == null)
+            string host = GetReachyMicrophoneTargetHost();
+            float deadline = Time.unscaledTime + Mathf.Min(3f, localAiAgentSidecarStartupTimeoutSeconds);
+            while (version == _clipPlaybackVersion && PreferReachySpeaker &&
+                   !IsSidecarAudioReady() && Time.unscaledTime < deadline)
             {
-                message = "Acted sequence loop audio clip is missing.";
-                return false;
+                yield return null;
             }
 
-            EnsureActedSequenceAudioSource();
-            if (_actedSequenceAudioSource == null)
-            {
-                message = "Acted sequence loop audio source is unavailable.";
-                return false;
-            }
-
-            _actedSequenceAudioSource.Stop();
-            _actedSequenceAudioSource.clip = clip;
-            _actedSequenceAudioSource.loop = true;
-            _actedSequenceAudioSource.Play();
-            StartRobotSpeakerAudioMirrorIfAvailable(clip, clip.name, loop: true, interrupt: true);
-            message = $"Started acted sequence audio '{clip.name}'.";
-            return true;
-        }
-
-        private void StartRobotSpeakerAudioMirrorIfAvailable(
-            AudioClip clip,
-            string label,
-            bool loop,
-            bool interrupt)
-        {
-            string endpoint = BuildRobotSpeakerAudioMirrorEndpoint();
-            if (clip == null)
-            {
-                return;
-            }
-
-            if (string.IsNullOrWhiteSpace(endpoint))
-            {
-                string reason = HasResolvedRobotSpeakerProbeForCurrentTarget()
-                    ? (string.IsNullOrWhiteSpace(_robotSpeakerMirrorStatus)
-                        ? "Robot speaker audio mirror endpoint is unavailable."
-                        : _robotSpeakerMirrorStatus)
-                    : "Robot speaker audio mirror endpoint is not configured yet.";
-                string detail = string.IsNullOrWhiteSpace(_robotSpeakerMirrorResolution)
-                    ? reason
-                    : $"{reason} Probe={_robotSpeakerMirrorResolution}";
-                LogRuntimeEvent(
-                    "robot-speaker",
-                    "audio-mirror-skipped",
-                    $"label={label}; detail={detail}",
-                    "WARN");
-                return;
-            }
-
-            byte[] wavBytes = EncodeAudioClipToWav(clip, out string encodeMessage);
-            if (wavBytes == null || wavBytes.Length == 0)
-            {
-                LogRuntimeEvent(
-                    "robot-speaker",
-                    "audio-mirror-skipped",
-                    $"label={label}; detail={encodeMessage}",
-                    "WARN");
-                return;
-            }
-
-            int requestVersion = ++_robotSpeakerAudioMirrorRequestVersion;
-            StartCoroutine(
-                SendRobotSpeakerAudioMirrorRequestCoroutine(
-                    endpoint,
-                    wavBytes,
-                    label,
-                    loop,
-                    interrupt,
-                    requestVersion));
-        }
-
-        private IEnumerator SendRobotSpeakerAudioMirrorRequestCoroutine(
-            string endpoint,
-            byte[] wavBytes,
-            string label,
-            bool loop,
-            bool interrupt,
-            int requestVersion)
-        {
-            if (requestVersion != _robotSpeakerAudioMirrorRequestVersion)
+            if (version != _clipPlaybackVersion)
             {
                 yield break;
             }
 
-            string jsonBody = JsonUtility.ToJson(new RobotSpeakerAudioMirrorPayload
+            string intent = string.IsNullOrWhiteSpace(localAiAgentEndpoint)
+                ? VoiceAgentBridge.DefaultEndpoint : localAiAgentEndpoint.Trim();
+            if (PreferReachySpeaker && host == GetReachyMicrophoneTargetHost() &&
+                IsSidecarAudioReady() && TryBuildSiblingEndpoint(intent, "/reachy-clip", out string endpoint))
             {
-                audio_base64 = Convert.ToBase64String(wavBytes),
-                format = "wav",
-                interrupt = interrupt,
-                loop = loop,
-                label = label ?? string.Empty
-            });
-            byte[] bodyBytes = Encoding.UTF8.GetBytes(jsonBody);
-
-            using (var request = new UnityWebRequest(endpoint, UnityWebRequest.kHttpVerbPOST))
-            {
-                request.uploadHandler = new UploadHandlerRaw(bodyBytes);
-                request.downloadHandler = new DownloadHandlerBuffer();
-                request.timeout = RobotSpeakerAudioMirrorTimeoutSeconds;
-                request.SetRequestHeader("Accept", "application/json");
-                request.SetRequestHeader("Content-Type", "application/json");
-                yield return request.SendWebRequest();
-
-#if UNITY_2020_2_OR_NEWER
-                bool failed = request.result != UnityWebRequest.Result.Success;
-#else
-                bool failed = request.isHttpError || request.isNetworkError;
-#endif
-                if (requestVersion != _robotSpeakerAudioMirrorRequestVersion)
+                // One blocking request per pass. Aborting closes the playback stream,
+                // and a lost Unity session cannot leave an infinite loop on the robot.
+                do
                 {
-                    yield break;
+                    using (var request = new UnityWebRequest(endpoint, UnityWebRequest.kHttpVerbPOST))
+                    {
+                        request.uploadHandler = new UploadHandlerRaw(wav);
+                        request.downloadHandler = new DownloadHandlerBuffer();
+                        request.timeout = Mathf.CeilToInt(clip.length) + RobotSpeakerAudioMirrorTimeoutSeconds;
+                        request.SetRequestHeader("Content-Type", "audio/wav");
+                        request.SetRequestHeader("X-Reachy-Host", host);
+                        _activeClipRequest = request;
+                        yield return request.SendWebRequest();
+                        if (version != _clipPlaybackVersion)
+                        {
+                            yield break;
+                        }
+                        _activeClipRequest = null;
+                        if (request.result != UnityWebRequest.Result.Success)
+                        {
+                            LogRuntimeEvent("robot-speaker", "clip-ssh-failed",
+                                $"clip={clip.name}; {request.error} {request.downloadHandler.text}", "WARN");
+                            break;
+                        }
+                        LogRuntimeEvent("robot-speaker", "clip-played", $"clip={clip.name}; host={host}", "INFO");
+                        if (!loop)
+                        {
+                            yield break;
+                        }
+                    }
                 }
-
-                string detail = string.IsNullOrWhiteSpace(request.downloadHandler?.text)
-                    ? (string.IsNullOrWhiteSpace(request.error)
-                        ? "Robot speaker audio mirror endpoint accepted the request."
-                        : request.error)
-                    : request.downloadHandler.text.Trim();
-                LogRuntimeEvent(
-                    "robot-speaker",
-                    failed ? "audio-mirror-failed" : "audio-mirror-started",
-                    $"label={label}; loop={loop}; endpoint={endpoint}; detail={detail}",
-                    failed ? "WARN" : "INFO");
+                while (PreferReachySpeaker && host == GetReachyMicrophoneTargetHost());
             }
+
+            // Only try a legacy HTTP relay that actually advertised clip support.
+            if (PreferReachySpeaker && host == GetReachyMicrophoneTargetHost() &&
+                HasResolvedRobotSpeakerProbeForCurrentTarget() && !string.IsNullOrEmpty(_robotSpeakerResolvedAudioEndpoint))
+            {
+                var payload = new RobotSpeakerAudioMirrorPayload
+                {
+                    audio_base64 = Convert.ToBase64String(wav),
+                    loop = loop,
+                    label = clip.name
+                };
+                using (var relay = new UnityWebRequest(_robotSpeakerResolvedAudioEndpoint, UnityWebRequest.kHttpVerbPOST))
+                {
+                    relay.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(JsonUtility.ToJson(payload)));
+                    relay.downloadHandler = new DownloadHandlerBuffer();
+                    relay.timeout = 3;
+                    relay.SetRequestHeader("Content-Type", "application/json");
+                    _activeClipRelayStopEndpoint = _robotSpeakerResolvedStopEndpoint;
+                    _activeClipRequest = relay;
+                    yield return relay.SendWebRequest();
+                    if (version != _clipPlaybackVersion)
+                    {
+                        yield break;
+                    }
+                    _activeClipRequest = null;
+                    if (relay.result == UnityWebRequest.Result.Success)
+                    {
+                        LogRuntimeEvent("robot-speaker", "audio-mirror-started", clip.name, "INFO");
+                        yield break;
+                    }
+                    StopClipRelay();
+                    LogRuntimeEvent("robot-speaker", "audio-mirror-failed", relay.error, "WARN");
+                }
+            }
+
+            LogRuntimeEvent("robot-speaker", "clip-pc-fallback", clip.name, "WARN");
+            PlayLocalClip(clip, loop);
         }
 
-        private void StopRobotSpeakerAudioMirrorIfAvailable(string reason)
+        private void StopClipRelay()
         {
-            string endpoint = BuildRobotSpeakerAudioStopEndpoint();
-            if (string.IsNullOrWhiteSpace(endpoint))
+            if (string.IsNullOrEmpty(_activeClipRelayStopEndpoint))
             {
                 return;
             }
-
-            int requestVersion = ++_robotSpeakerAudioMirrorRequestVersion;
-            StartCoroutine(SendRobotSpeakerAudioStopRequestCoroutine(endpoint, reason, requestVersion));
+            StartCoroutine(SendRobotSpeakerAudioStopRequestCoroutine(
+                _activeClipRelayStopEndpoint, "Acted sequence stopped.", _clipPlaybackVersion));
+            _activeClipRelayStopEndpoint = null;
         }
 
         private IEnumerator SendRobotSpeakerAudioStopRequestCoroutine(
@@ -22100,7 +22014,7 @@ namespace Reachy.ControlApp
 #else
                 bool failed = request.isHttpError || request.isNetworkError;
 #endif
-                if (requestVersion != _robotSpeakerAudioMirrorRequestVersion)
+                if (requestVersion != _clipPlaybackVersion)
                 {
                     yield break;
                 }
@@ -22173,22 +22087,16 @@ namespace Reachy.ControlApp
             return wavBytes;
         }
 
-        private void StopActedSequenceLoopAudio(bool clearClip)
+        private void StopActedSequenceAudio()
         {
-            if (_actedSequenceAudioSource == null)
-            {
-                return;
-            }
-
-            if (_actedSequenceAudioSource.isPlaying)
+            ++_clipPlaybackVersion;
+            _activeClipRequest?.Abort();
+            _activeClipRequest = null;
+            StopClipRelay();
+            if (_actedSequenceAudioSource != null)
             {
                 _actedSequenceAudioSource.Stop();
-            }
-
-            StopRobotSpeakerAudioMirrorIfAvailable("Acted sequence loop audio stopped.");
-            _actedSequenceAudioSource.loop = false;
-            if (clearClip)
-            {
+                _actedSequenceAudioSource.loop = false;
                 _actedSequenceAudioSource.clip = null;
             }
         }
@@ -27490,7 +27398,7 @@ namespace Reachy.ControlApp
         {
             GUILayout.Label("Microphones", _titleStyle);
             GUILayout.Label(
-                "PC mic keeps the current sidecar path. In a real robot session you can keep PC-only input, use Reachy only, or blend both into one feed.");
+                "Reachy Mic is the default in all listening modes. The PC mic takes over in simulation or when Reachy's mic is unavailable.");
 
             localAiAgentConnectionMicrophoneSourceMode = (ConnectionMicrophoneSourceMode)GUILayout.Toolbar(
                 (int)localAiAgentConnectionMicrophoneSourceMode,
@@ -27581,8 +27489,10 @@ namespace Reachy.ControlApp
 
             GUILayout.Label(
                 localAiAgentConnectionMicrophoneSourceMode == ConnectionMicrophoneSourceMode.PcOnly
-                    ? "PC mic only keeps behavior identical to the current app, even while the real robot is connected."
-                    : "Reachy 2021 mic capture uses SSH to the robot computer, then the sidecar keeps PC mic input and mixes both by default.");
+                    ? "Only the selected PC microphone is used."
+                    : localAiAgentConnectionMicrophoneSourceMode == ConnectionMicrophoneSourceMode.Blend
+                        ? "Both microphones are mixed when Reachy is available."
+                        : "Reachy's microphone uses SSH. PC input resumes automatically if capture fails.");
         }
 
         private void DrawTtsConnectionsSection()

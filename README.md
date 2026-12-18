@@ -83,6 +83,17 @@ require running any separate `Install GRPC` step before the project compiles.
 | Teleoperation (VR) | ⚠️ Reserved tab with no dedicated workflow implemented yet. ⚠️ |
 | Connections | Runtime connection and sidecar settings for robot host and port, microphone input, TTS mirroring, SSH helper setup, and recovery automation. |
 
+### Robot audio
+
+Local AI and all online personas default to **Reachy Mic** when a real robot is connected.
+Speech, including Chit Chat, Oz Mode and the introduction, uses **Prefer Reachy's speaker**.
+The same setting routes emotion sounds and looping clips in **Animations & Poses** to Reachy
+over SSH. Animation playback works with AI off and does not start listening.
+
+The PC takes over for either device if it is unavailable. Simulation uses PC audio.
+Choose **PC Mic** or **Blend Both** in **Connections** to override input, or turn off
+**Prefer Reachy's speaker** for PC output. Interface clicks and the PC microphone test stay local.
+
 When connected to a real Reachy with robot speaker output enabled, **Reachy
 speaker volume** appears at the top of **General**, **AI**, and **AI Modes**.
 The shared slider adjusts the robot's speaker from 0% (muted) to 100%, including

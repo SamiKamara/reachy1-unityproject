@@ -3,6 +3,7 @@
 This folder contains a lightweight local sidecar service that Unity can connect to through:
 - `GET /intent`
 - `POST /speak`
+- `POST /reachy-clip`
 - `POST /help`
 
 The service is local-only by default (`127.0.0.1:8099`) and is compatible with `VoiceAgentBridge` defaults.
@@ -121,7 +122,14 @@ In simulation the sidecar uses PC audio. Standalone Windows builds include the P
 With Reachy's microphone and speaker active together, say `Reachy, stop` or `Reachy, lopeta` to interrupt
 an ongoing reply. The application's Stop control also stops speech.
 
-The optional HTTP speaker helper receives mirrored sound effects and supports legacy TTS endpoints.
+Unity sends each animation sound to `POST /reachy-clip` as a PCM WAV body
+(`Content-Type: audio/wav`, up to 16 MiB). The `X-Reachy-Host` header must match the connected
+robot in the active audio settings. The sidecar uses the SSH speaker path even when AI is off.
+Each request covers one playback. Unity repeats requests for loops and cancels the current
+request when the sequence stops. This leaves the TTS queue and microphone settings alone.
+
+The optional HTTP speaker helper supports legacy TTS endpoints and serves as a fallback for
+animation sounds if SSH playback fails. Unity plays the clip locally if neither route is available.
 
 Run this on the robot computer:
 ```bash
@@ -158,13 +166,17 @@ Unity UI also exposes:
 - SSH user/password fields for helper actions
 - `Start spk srv` button to launch the remote helper from the app on Windows
 
-The local desktop/device audio still plays through the existing sidecar at `http://127.0.0.1:8099/speak`.
+The sidecar at `http://127.0.0.1:8099/speak` handles local and online speech synthesis.
+Both use the same speaker preference as animation sounds.
 
 Useful runtime log events:
 - `robot-speaker probe-ok`
 - `robot-speaker probe-failed`
 - `robot-speaker tts-mirror-accepted`
 - `robot-speaker tts-mirror-failed`
+- `robot-speaker clip-played`
+- `robot-speaker clip-ssh-failed`
+- `robot-speaker clip-pc-fallback`
 - `robot-speaker audio-mirror-started`
 - `robot-speaker audio-mirror-failed`
 
@@ -191,7 +203,7 @@ In Unity Local AI Agent panel keep these defaults (or set explicitly):
   - hold-to-record mic test button that plays captured audio on release
 - Connections view now also has a `Microphones` panel:
   - `PC Mic`, `Reachy Mic`, and `Blend Both` routing modes
-  - `Blend Both` is the default and falls back to PC mic only until a real robot session is active
+  - `Reachy Mic` is the default for local AI and every online persona. It falls back to the PC mic when disconnected or capture fails, then switches back once Reachy delivers audio again.
   - Reachy 2021 mic audio is captured over SSH from the robot computer with default credentials `reachy / reachy`
 
 Turn on `Enable AI` in Unity to use the selected Local or Online backend. With `Auto-start sidecar` enabled, Unity starts the sidecar when needed. A running sidecar applies the selected backend and persona before Unity starts polling it.

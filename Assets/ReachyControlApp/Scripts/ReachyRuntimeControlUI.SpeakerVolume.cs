@@ -46,15 +46,13 @@ namespace Reachy.ControlApp
             public bool missing_ssh_runtime;
         }
 
-        private bool UseReachySpeakerVolume => localAiAgentMirrorTtsToRobotSpeaker && IsRealRobotSessionActive();
-
-        private bool ShowReachySpeakerVolume => UseReachySpeakerVolume &&
+        private bool ShowReachySpeakerVolume => PreferReachySpeaker &&
             (_activeMenuView == RuntimeMenuView.General || _activeMenuView == RuntimeMenuView.AI ||
              _activeMenuView == RuntimeMenuView.AiModes);
 
         private void UpdateReachySpeakerVolume()
         {
-            string host = UseReachySpeakerVolume ? GetReachyMicrophoneTargetHost() : string.Empty;
+            string host = PreferReachySpeaker ? GetReachyMicrophoneTargetHost() : string.Empty;
             if (!string.Equals(host, _speakerVolumeHost, StringComparison.OrdinalIgnoreCase))
             {
                 _speakerVolumeHost = host;
